@@ -1,0 +1,499 @@
+```python
+# === Cell 2: 데이터 로드 ===
+read_start = time.time()
+train = pd.read_csv(TRAIN_PATH)
+test  = pd.read_csv(TEST_PATH)
+print(f"[Loaded] train={train.shape}, test={test.shape} (took {time.time()-read_start:.1f}s)")
+
+# 필수 컬럼 체크
+req_cols = ["time", "pv_id", "coord1", "coord2"]
+miss = [c for c in req_cols if c not in train.columns]
+if miss:
+    print("⚠️ train 결측 컬럼:", miss)
+miss = [c for c in req_cols if c not in test.columns]
+if miss:
+    print("⚠️ test 결측 컬럼:", miss)
+
+```
+
+```python
+# === Cell 3: 공간 RBF 센터/감마 (Gaussian basis for GP 근사) ===
+lat_train = pd.to_numeric(train["coord1"], errors="coerce")
+lon_train = pd.to_numeric(train["coord2"], errors="coerce")
+
+lat_lo, lat_hi = lat_train.quantile([0.05, 0.95]).astype(float)
+lon_lo, lon_hi = lon_train.quantile([0.05, 0.95]).astype(float)
+
+SP_CENTERS = [
+    (float(lat_lo), float(lon_lo)),
+    (float(lat_lo), float(lon_hi)),
+    (float(lat_hi), float(lon_lo)),
+    (float(lat_hi), float(lon_hi)),
+]
+SP_GAMMA = 8.0  # 커질수록 국소성↑ (데이터에 따라 4~12 탐색 가능)
+print("[Spatial] centers:", SP_CENTERS, "| gamma:", SP_GAMMA)
+
+```
+
+```python
+# === Cell 4: 시간/태양 물리 피처 ===
+import numpy as np, pandas as pd
+
+def add_time_features_fast(df, time_col="time"):
+    s = df[time_col].astype(str)
+    hour   = pd.to_numeric(s.str.slice(11, 13), errors="coerce")
+    minute = pd.to_numeric(s.str.slice(14, 16), errors="coerce")
+    daystr = s.str.slice(0, 10)
+    doy    = pd.to_datetime(daystr, errors="coerce").dt.dayofyear
+
+    out = df.copy()
+    out["hour"] = hour.astype("float32")
+    out["minute"] = minute.astype("float32")
+    out["doy"] = doy.astype("float32")
+    out["mod"] = (out["hour"]*60 + out["minute"]).astype("float32")
+    out["sin_h"]   = np.sin(2*np.pi*out["hour"]/24.0).astype("float32")
+    out["cos_h"]   = np.cos(2*np.pi*out["hour"]/24.0).astype("float32")
+    out["sin_mod"] = np.sin(2*np.pi*out["mod"]/1440.0).astype("float32")
+    out["cos_mod"] = np.cos(2*np.pi*out["mod"]/1440.0).astype("float32")
+    out["sin_doy"] = np.sin(2*np.pi*out["doy"]/366.0).astype("float32")
+    out["cos_doy"] = np.cos(2*np.pi*out["doy"]/366.0).astype("float32")
+    return out
+
+def approx_sun_elev(df):
+    lat = pd.to_numeric(df.get("coord1"), errors="coerce").fillna(36.0)
+    lon = pd.to_numeric(df.get("coord2"), errors="coerce").fillna(128.0)
+    hour = pd.to_numeric(df["hour"], errors="coerce").fillna(12.0)
+    minute = pd.to_numeric(df["minute"], errors="coerce").fillna(0.0)
+    doy = pd.to_numeric(df["doy"], errors="coerce").fillna(182.0)
+
+    tz = 9.0
+    lat_r = np.deg2rad(lat.to_numpy(dtype=float))
+    frac_hour = hour.to_numpy(dtype=float) + minute.to_numpy(dtype=float)/60.0
+    gamma = 2*np.pi/365.0 * (doy.to_numpy(dtype=float) - 1 + (frac_hour - 12.0)/24.0)
+    decl = (0.006918 
+            - 0.399912*np.cos(gamma) + 0.070257*np.sin(gamma)
+            - 0.006758*np.cos(2*gamma) + 0.000907*np.sin(2*gamma)
+            - 0.002697*np.cos(3*gamma) + 0.00148*np.sin(3*gamma))
+    eqtime = 229.18*(0.000075 + 0.001868*np.cos(gamma) - 0.032077*np.sin(gamma)
+                     - 0.014615*np.cos(2*gamma) - 0.040849*np.sin(2*gamma))
+    time_offset = eqtime + 4.0*lon.to_numpy(dtype=float) - 60.0*tz
+    tst = (frac_hour*60.0 + time_offset) % 1440.0
+    ha = np.deg2rad((tst/4.0) - 180.0)
+    elev = np.arcsin(np.sin(lat_r)*np.sin(decl) + np.cos(lat_r)*np.cos(decl)*np.cos(ha))
+    return pd.Series(np.rad2deg(elev).astype("float32"), index=df.index, name="sun_elev")
+
+def extraterrestrial_irradiance(df):
+    elev = np.clip(df["sun_elev"], -90, 90).astype("float32")
+    doy  = pd.to_numeric(df["doy"], errors="coerce").fillna(182.0).astype("float32")
+    e0 = (1.00011 + 0.034221*np.cos(2*np.pi*doy/365.0) + 0.00128*np.sin(2*np.pi*doy/365.0)
+                      + 0.000719*np.cos(4*np.pi*doy/365.0) + 0.000077*np.sin(4*np.pi*doy/365.0))
+    i0 = 1367.0 * e0 * np.sin(np.deg2rad(np.maximum(elev, 0)))
+    return pd.Series(i0.astype("float32"), index=df.index, name="I0")
+
+```
+
+```python
+# === Cell 5: 전처리 + 라그/롤링 + 피처 빌더 ===
+def preprocess_vars(df):
+    out = df.copy()
+
+    # 강수/강설/1시간 강수: 결측=0, 음수 제거
+    for c in ["precip_1h", "rain", "snow"]:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0.0).clip(lower=0).astype("float32")
+
+    # 습도 clip
+    for c in ["humidity", "rel_hum"]:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").clip(0, 100).astype("float32")
+
+    # UV 지수
+    if "uv_idx" in out.columns:
+        out["uv_idx"] = pd.to_numeric(out["uv_idx"], errors="coerce").fillna(-1).clip(lower=-1).astype("float32")
+
+    # 시정/기압/지면기압: 음수 제거
+    for c in ["vis", "pressure", "ground_press"]:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce").clip(lower=0).astype("float32")
+
+    # 풍향 → sin/cos
+    def dir_to_sin_cos(col, prefix):
+        d = pd.to_numeric(out[col], errors="coerce")
+        r = np.deg2rad(d)
+        out[f"{prefix}_sin"] = np.sin(r).astype("float32")
+        out[f"{prefix}_cos"] = np.cos(r).astype("float32")
+        out.drop(columns=[col], inplace=True)
+
+    if "wind_dir_a" in out.columns: dir_to_sin_cos("wind_dir_a", "wda")
+    if "wind_dir_b" in out.columns: dir_to_sin_cos("wind_dir_b", "wdb")
+
+    # pv_id → code
+    out["pv_id_code"] = out["pv_id"].astype("category").cat.codes.astype("int32") if "pv_id" in out.columns else 0
+
+    # 운량
+    if "cloud_a" in out.columns: out["cloud_a"] = pd.to_numeric(out["cloud_a"], errors="coerce").clip(0,100).astype("float32")
+    if "cloud_b" in out.columns: out["cloud_b"] = pd.to_numeric(out["cloud_b"], errors="coerce").clip(0,100).astype("float32")
+    out["cloud_mean"] = (out.get("cloud_a", 0) + out.get("cloud_b", 0))/2.0
+
+    return out
+
+def add_lag_rolling(df, by="pv_id", order_col="time"):
+    cols = [c for c in ["uv_idx","cloud_a","cloud_b","humidity","rel_hum","temp_a","temp_b"] if c in df.columns]
+    if not cols or by not in df.columns or order_col not in df.columns:
+        return df
+    g = df.sort_values(order_col).groupby(by, sort=False)
+    for c in cols:
+        df[f"{c}_lag1"] = g[c].shift(1)
+        df[f"{c}_roll3"] = g[c].shift(1).rolling(3, min_periods=1).mean()
+    return df
+
+BASE_NUM = [
+    'appr_temp','ceiling','cloud_b','dew_point','precip_1h','pressure',
+    'real_feel_temp','real_feel_temp_shade','rel_hum','temp_b','uv_idx','vis',
+    'wind_chill_temp','wind_gust_spd','wind_spd_b','cloud_a','ground_press',
+    'humidity','rain','snow','temp_a','temp_max','temp_min','wind_spd_a',
+    'coord1','coord2',
+    'hour','minute','doy','mod','sin_h','cos_h','sin_mod','cos_mod','sin_doy','cos_doy',
+    'sun_elev','I0','cloud_mean',
+    'uv_idx_lag1','uv_idx_roll3','cloud_a_lag1','cloud_a_roll3','cloud_b_lag1','cloud_b_roll3',
+    'humidity_lag1','humidity_roll3','rel_hum_lag1','rel_hum_roll3','temp_a_lag1','temp_a_roll3','temp_b_lag1','temp_b_roll3',
+    'wda_sin','wda_cos','wdb_sin','wdb_cos'
+]
+
+def build_features(df):
+    df = add_time_features_fast(df)
+    df["sun_elev"] = approx_sun_elev(df)
+    df["I0"] = extraterrestrial_irradiance(df)
+    df = preprocess_vars(df)
+    df = add_lag_rolling(df, by="pv_id", order_col="time")
+    feat_cols = [c for c in BASE_NUM if c in df.columns] + ["pv_id_code"]
+    X = df[feat_cols].astype("float32")
+    return X, feat_cols
+
+def align_columns(X, columns):
+    X2 = X.reindex(columns=columns, fill_value=0).astype("float32")
+    return X2.to_numpy(dtype=np.float32)
+
+```
+
+```python
+# === Cell 6: 모델 함수 (Zero Classifier + Positive Regressor) ===
+def fit_zero_classifier_with_hour_threshold(X_all_np, y_all, hours_all, groups_all):
+    y_all_np   = np.asarray(y_all, dtype=np.float32)
+    hours_all  = np.asarray(hours_all, dtype=np.int16)
+    groups_all = np.asarray(groups_all)
+
+    y_zero = (y_all_np == 0).astype(np.int8)
+
+    # 0/양수 균형 샘플링
+    idx0 = np.where(y_zero == 1)[0]
+    idx1 = np.where(y_zero == 0)[0]
+    take0 = min(len(idx0), MAX_CLS_ROWS // 2)
+    take1 = min(len(idx1), MAX_CLS_ROWS - take0)
+    rng = np.random.default_rng(RANDOM_STATE)
+    sub = np.concatenate([rng.choice(idx0, take0, replace=False),
+                          rng.choice(idx1, take1, replace=False)])
+    sub.sort()
+
+    X = X_all_np[sub]
+    y = y_zero[sub]
+    g = groups_all[sub]
+    h = hours_all[sub]
+
+    # 분류기: LightGBM 우선, 없으면 HGB
+    use_lgbm = False
+    try:
+        import lightgbm as lgb
+        use_lgbm = True
+        clf_params = dict(
+            n_estimators=1400, learning_rate=0.05, num_leaves=191,
+            min_data_in_leaf=400, subsample=0.9, colsample_bytree=0.9,
+            objective="binary", class_weight="balanced",
+            reg_alpha=0.0, reg_lambda=5.0,
+            random_state=RANDOM_STATE, n_jobs=-1
+        )
+    except Exception:
+        pass
+
+    # OOF 확률
+    gkf = GroupKFold(n_splits=5)
+    p0_oof = np.zeros(len(X), dtype=np.float32)
+
+    for tr, va in gkf.split(X, y, groups=g):
+        if use_lgbm:
+            m = lgb.LGBMClassifier(**clf_params)
+            m.fit(X[tr], y[tr])
+            p = m.predict_proba(X[va])[:, 1]
+        else:
+            from sklearn.ensemble import HistGradientBoostingClassifier
+            w0 = (y[tr]==0).sum() / len(y[tr])
+            sw = np.where(y[tr]==1, w0, 1-w0)
+            m = HistGradientBoostingClassifier(learning_rate=0.08, max_iter=400, random_state=RANDOM_STATE)
+            m.fit(X[tr], y[tr], sample_weight=sw)
+            p = m.predict_proba(X[va])[:, 1]
+        p0_oof[va] = p.astype(np.float32)
+
+    # 시간대별 임계: train의 zero 비율 매칭
+    zero_ratio_by_hour = pd.Series(y).groupby(pd.Series(h)).mean()
+    global_ratio = float(y.mean())
+    thr_by_hour = {}
+    for hour in range(24):
+        mask = (h == hour)
+        if mask.sum() < 50:
+            thr = np.quantile(p0_oof, 1 - global_ratio)
+        else:
+            target = float(zero_ratio_by_hour.get(hour, global_ratio))
+            thr = np.quantile(p0_oof[mask], 1 - target)
+        thr_by_hour[hour] = float(np.clip(thr, 0.30, 0.995))
+
+    # 최종 분류기 재학습
+    if use_lgbm:
+        clf = lgb.LGBMClassifier(**clf_params)
+        clf.fit(X, y)
+    else:
+        from sklearn.ensemble import HistGradientBoostingClassifier
+        w0 = (y==0).sum()/len(y)
+        sw = np.where(y==1, w0, 1-w0)
+        clf = HistGradientBoostingClassifier(learning_rate=0.08, max_iter=400, random_state=RANDOM_STATE)
+        clf.fit(X, y, sample_weight=sw)
+
+    return clf, thr_by_hour
+
+def fit_positive_regressor_with_hour_bias(X_all_np, y_all):
+    y_all_np = np.asarray(y_all, dtype=np.float32)
+    mask_pos = y_all_np > 0
+    Xp = X_all_np[mask_pos]
+    yp = np.log1p(y_all_np[mask_pos])
+
+    if len(yp) > MAX_POS_ROWS:
+        rng = np.random.default_rng(RANDOM_STATE)
+        idx = rng.choice(len(yp), MAX_POS_ROWS, replace=False)
+        Xp, yp = Xp[idx], yp[idx]
+
+    # 모델 (LightGBM 없으면 HGB)
+    use_lgbm = False
+    try:
+        import lightgbm as lgb
+        use_lgbm = True
+        reg = lgb.LGBMRegressor(
+            n_estimators=2000, learning_rate=0.05, num_leaves=191,
+            min_data_in_leaf=500, subsample=0.85, colsample_bytree=0.9,
+            objective="mae", reg_lambda=6.0, random_state=RANDOM_STATE, n_jobs=-1
+        )
+    except Exception:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+        reg = HistGradientBoostingRegressor(
+            learning_rate=0.08, max_iter=400, max_leaf_nodes=31,
+            min_samples_leaf=200, random_state=RANDOM_STATE
+        )
+
+    # 간단 홀드아웃으로 적합
+    n = len(yp)
+    cut = int(n*0.9)
+    reg.fit(Xp[:cut], yp[:cut])
+    return reg
+
+```
+
+```python
+# === Cell 7: 위치/인터랙션/RBF 피처 생성 ===
+import numpy as np, pandas as pd
+
+def add_interactions(df):
+    # ---- 기존 인터랙션 ----
+    cb = pd.to_numeric(df.get('cloud_b'), errors='coerce')
+    ca = pd.to_numeric(df.get('cloud_a'), errors='coerce')
+    uv = pd.to_numeric(df.get('uv_idx'),  errors='coerce')
+    ta = pd.to_numeric(df.get('temp_a'),  errors='coerce')
+    tb = pd.to_numeric(df.get('temp_b'),  errors='coerce')
+    tmax = pd.to_numeric(df.get('temp_max'), errors='coerce')
+    tmin = pd.to_numeric(df.get('temp_min'), errors='coerce')
+    hum = pd.to_numeric(df.get('humidity'), errors='coerce')
+    dp  = pd.to_numeric(df.get('dew_point'), errors='coerce')
+    wsa = pd.to_numeric(df.get('wind_spd_a'), errors='coerce')
+    wsb = pd.to_numeric(df.get('wind_spd_b'), errors='coerce')
+    vis = pd.to_numeric(df.get('vis'), errors='coerce')
+
+    cloud_tot = (cb.fillna(0) + ca.fillna(0)) / 200.0  # 0~1
+    df['cloud_tot'] = cloud_tot.astype('float32')
+    df['uv_eff']    = (uv.fillna(0) * (1.0 - cloud_tot)).astype('float32')
+    df['temp_mean'] = ((ta.fillna(tb).fillna(0) + tb.fillna(ta).fillna(0)) / 2.0).astype('float32')
+    df['temp_range']= (tmax.fillna(ta) - tmin.fillna(tb)).fillna(0).astype('float32')
+    df['temp_diff'] = (ta - tb).fillna(0).astype('float32')
+    df['dew_dep']   = (ta.fillna(tb) - dp).fillna(0).astype('float32')
+    df['hum_x_cld'] = (hum.fillna(0) * cloud_tot).astype('float32')
+    df['wind_mean'] = ((wsa.fillna(wsb).fillna(0) + wsb.fillna(wsa).fillna(0)) / 2.0).astype('float32')
+    df['vis_x_uv']  = (vis.fillna(0) * uv.fillna(0)).astype('float32')
+
+    # ---- 위치 정보 강화 ----
+    lat = pd.to_numeric(df.get('coord1'), errors='coerce')
+    lon = pd.to_numeric(df.get('coord2'), errors='coerce')
+
+    # 표준화된 위/경도
+    lat_norm = (lat - lat.mean()) / (lat.std() + 1e-6)
+    lon_norm = (lon - lon.mean()) / (lon.std() + 1e-6)
+    df['lat_norm'] = lat_norm.astype('float32')
+    df['lon_norm'] = lon_norm.astype('float32')
+
+    # 위/경도 sin/cos
+    lat_r = np.deg2rad(lat)
+    lon_r = np.deg2rad(lon)
+    df['sin_lat'] = np.sin(lat_r).astype('float32')
+    df['cos_lat'] = np.cos(lat_r).astype('float32')
+    df['sin_lon'] = np.sin(lon_r).astype('float32')
+    df['cos_lon'] = np.cos(lon_r).astype('float32')
+
+    # ---- Gaussian kernel basis (GP 근사) ----
+    if 'SP_CENTERS' in globals() and SP_CENTERS:
+        for k, (clat, clon) in enumerate(SP_CENTERS):
+            d2 = (lat - clat).pow(2) + (lon - clon).pow(2)  # deg^2
+            df[f'rbf_{k}'] = np.exp(-SP_GAMMA * d2).astype('float32')
+
+    return df
+
+```
+
+```python
+# === Cell 8: 실행 파이프라인 (학습 → 예측 → 제출 저장 → 검증 리포트) ===
+print("[Build] base features ...")
+X_tr_all, base_cols = build_features(train)
+X_te, _             = build_features(test)
+
+# 위치/인터랙션/RBF 추가
+X_tr_all = add_interactions(X_tr_all.copy())
+X_te     = add_interactions(X_te.copy())
+
+# 최종 사용 컬럼
+geo_cols  = ['lat_norm','lon_norm','sin_lat','cos_lat','sin_lon','cos_lon']
+rbf_cols  = [c for c in X_tr_all.columns if c.startswith('rbf_')]
+feat_cols = base_cols + [
+    'cloud_tot','uv_eff','temp_mean','temp_range','temp_diff',
+    'dew_dep','hum_x_cld','wind_mean','vis_x_uv'
+] + [c for c in geo_cols if c in X_tr_all.columns] + rbf_cols
+
+# 중복 제거하며 순서 보존
+COLS = list(dict.fromkeys(feat_cols + ['pv_id_code']))
+
+# 정렬/정합 → numpy
+X_tr_np = align_columns(X_tr_all, COLS)
+X_te_np = align_columns(X_te, COLS)
+
+# 라벨/메타
+y_tr     = train['nins'].astype('float32').to_numpy()
+hours_tr = X_tr_all['hour'].astype('int16').to_numpy()
+groups_tr= X_tr_all['pv_id_code'].to_numpy()
+
+# 0/양수 분류기
+print("[Train] zero classifier ...")
+clf, thr_by_hour = fit_zero_classifier_with_hour_threshold(X_tr_np, y_tr, hours_tr, groups_tr)
+
+# 양수 회귀기
+print("[Train] positive regressor ...")
+reg = fit_positive_regressor_with_hour_bias(X_tr_np, y_tr)
+
+# 시간대 bias (10% 홀드아웃)
+mask_pos = y_tr > 0
+Xp = X_tr_np[mask_pos]
+yp = np.log1p(y_tr[mask_pos])
+n  = len(yp)
+cut = int(n*0.9)
+y_val_hat = np.expm1(np.clip(reg.predict(Xp[cut:]), 0, None)).astype('float32')
+y_val     = np.expm1(yp[cut:]).astype('float32')
+h_val     = X_tr_all.loc[mask_pos, 'hour'].astype('int16').to_numpy()[cut:]
+bias_by_hour = pd.Series(y_val_hat - y_val).groupby(pd.Series(h_val)).median().to_dict()
+
+# 예측
+print("[Predict] on test ...")
+try:
+    p0_te = clf.predict_proba(X_te_np)[:, 1].astype('float32')
+except Exception:
+    p0_te = clf.predict(X_te_np).astype('float32')
+
+y_pos_hat = np.expm1(np.clip(reg.predict(X_te_np), 0, None)).astype('float32')
+
+# (옵션) 발전소별 바이어스 보정
+if USE_BIAS:
+    from sklearn.model_selection import GroupKFold
+    from sklearn.metrics import mean_absolute_error
+    def plant_bias_correction_np(X_all_np, y_all_series, pv_codes):
+        uniq = np.unique(pv_codes)
+        n_splits = max(2, min(4, len(uniq)))
+        gkf = GroupKFold(n_splits=n_splits)
+        oof = np.zeros(len(X_all_np), dtype="float32")
+        for k, (tr, va) in enumerate(gkf.split(X_all_np, y_all_series, groups=pv_codes), 1):
+            m = fit_positive_regressor_with_hour_bias(X_all_np[tr], y_all_series.iloc[tr])
+            p = np.clip(np.expm1(np.clip(m.predict(X_all_np[va]), 0, None)), 0, None).astype("float32")
+            print(f"[OOF {k}/{n_splits}] MAE = {mean_absolute_error(y_all_series.iloc[va], p):.4f}")
+            oof[va] = p
+        resid = (y_all_series.to_numpy(dtype="float32") - oof).astype("float32")
+        bias = pd.Series(resid).groupby(pd.Series(pv_codes)).mean()
+        return bias
+
+    bias = plant_bias_correction_np(X_tr_np, pd.Series(y_tr), X_tr_all['pv_id_code'].to_numpy())
+    bmap = bias.to_dict()
+    pv_te = X_te['pv_id_code'].to_numpy()
+    corr = np.array([bmap.get(int(c), 0.0) for c in pv_te], dtype='float32')
+    y_pos_hat = np.clip(y_pos_hat - corr, 0, None)
+
+# 시간대 bias 보정
+h_te = X_te['hour'].astype('int16').to_numpy()
+cor = np.array([bias_by_hour.get(int(h), 0.0) for h in h_te], dtype='float32')
+y_pos_hat = np.clip(y_pos_hat - cor, 0, None)
+
+# 시간대 임계 적용 (훈련 분포 매칭)
+thr_vec = np.array([thr_by_hour.get(int(h), 0.9) for h in h_te], dtype=np.float32)
+mask_zero = p0_te >= thr_vec
+pred_final = y_pos_hat.copy()
+pred_final[mask_zero] = 0.0
+pred_final[pred_final < 0] = 0.0
+
+# 저장
+sub_path = next((p for p in SUB_CANDIDATES if os.path.exists(p)), None)
+if sub_path:
+    sub = pd.read_csv(sub_path)
+    if 'nins' in sub.columns and len(sub) == len(pred_final):
+        sub['nins'] = pred_final
+    else:
+        sub = pd.DataFrame({'nins': pred_final})
+else:
+    sub = pd.DataFrame({'nins': pred_final})
+sub.to_csv(OUT_PATH, index=False)
+print(f"[OK] wrote {OUT_PATH} — zeros:{(pred_final==0).mean():.3f}")
+
+# ===== 빠른 검증 리포트: 시간/계절 MAE (의견 3 반영) =====
+VAL_FRAC = 0.10
+n_tr_all = len(y_tr)
+val_start = int(n_tr_all*(1-VAL_FRAC))
+val_idx = np.arange(val_start, n_tr_all)
+try:
+    p0_val = clf.predict_proba(X_tr_np[val_idx])[:,1].astype('float32')
+except Exception:
+    p0_val = clf.predict(X_tr_np[val_idx]).astype('float32')
+
+ypos_val = np.expm1(np.clip(reg.predict(X_tr_np[val_idx]), 0, None)).astype('float32')
+hours_val = X_tr_all['hour'].astype('int16').to_numpy()[val_idx]
+thr_vec_val = np.array([thr_by_hour.get(int(h), 0.9) for h in hours_val], dtype=np.float32)
+mask_zero_val = p0_val >= thr_vec_val
+yhat_val = ypos_val.copy(); yhat_val[mask_zero_val] = 0.0
+ytrue_val = y_tr[val_idx]
+
+print(f"[VAL] MAE(all) = {mean_absolute_error(ytrue_val, yhat_val):.3f}")
+
+ae = np.abs(ytrue_val - yhat_val)
+dfh = pd.DataFrame({"h": hours_val, "ae": ae})
+print("[VAL] MAE by hour:")
+print(dfh.groupby("h")["ae"].mean().round(3))
+
+doy_val = X_tr_all['doy'].astype('int16').to_numpy()[val_idx]
+season = pd.cut(doy_val, [0,80,172,264,355,366],
+                labels=["winter","spring","summer","autumn","late_fall"], include_lowest=True)
+dfs = pd.DataFrame({"season": season, "ae": ae})
+print("[VAL] MAE by season:")
+print(dfs.groupby("season")["ae"].mean().round(3))
+
+```
+
+```python
+#시간대별 0 비율 빠르게 확인(선택)
+pd.Series((pred_final==0)).groupby(X_te['hour'].round()).mean()
+```
